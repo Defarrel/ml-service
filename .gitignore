@@ -1,0 +1,16 @@
+# Virtual Environments
+venv/
+env/
+.venv/
+
+# Compiled files & Cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Jupyter Notebook 
+.ipynb_checkpoints/
+
+models/
