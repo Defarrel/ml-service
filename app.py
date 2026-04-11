@@ -8,6 +8,8 @@ from pydantic import BaseModel
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import NearestNeighbors
+import yfinance as yf
+import pytz
 
 # Impor fungsi dari file terpisah yang baru dibuat
 from data_processor import fetch_yfinance_data, calculate_live_features
@@ -49,11 +51,11 @@ except Exception:
 # Schemas
 class StockRequest(BaseModel):
     ticker: str
-    period: str = "6mo"
+    period: str = "2y"
 
 class WatchlistRequest(BaseModel):
     tickers: List[str]
-    period: str = "1y"
+    period: str = "2y"
 
 
 # Routes
@@ -65,6 +67,67 @@ def read_root():
 def get_available_tickers():
     return {"status": "success", "count": len(tickers_list), "tickers": tickers_list}
 
+@app.get("/ihsg")
+def get_ihsg_live():
+    try:
+        ihsg = yf.Ticker("^JKSE")
+        
+        # 1. Ambil data intraday untuk chart
+        ihsg_data = ihsg.history(period="1d", interval="30m")
+        if ihsg_data.empty:
+            return {"status": "error", "message": "Market tutup / Data kosong"}
+
+        price = float(ihsg_data["Close"].iloc[-1])
+        latest_date = ihsg_data.index[-1].date() # Cari tahu ini tanggal berapa
+
+        # 2. CARA TERAKURAT MENCARI PREV_CLOSE (Sama persis dengan Google Finance)
+        try:
+            # Cara 1: Gunakan data asli bawaan bursa dari fast_info (Sangat akurat)
+            prev_close = float(ihsg.fast_info.previous_close)
+        except Exception:
+            # Cara 2 (Fallback): Tarik 10 hari, saring HANYA tanggal sebelum 'latest_date'
+            daily = ihsg.history(period="10d", interval="1d")
+            daily_past = daily[daily.index.date < latest_date] 
+            prev_close = float(daily_past["Close"].iloc[-1])
+
+        # Hitung selisih poin dan persentase
+        change = price - prev_close
+        pct = (change / prev_close) * 100
+
+        # =========================
+        # LAST UPDATE TIME (WIB)
+        # =========================
+        last_time = ihsg_data.index[-1]
+        try:
+            last_time = last_time.tz_convert("Asia/Jakarta")
+        except Exception:
+            pass
+        last_time_str = last_time.strftime("%H:%M WIB")
+
+        # Susun data untuk Chart Frontend
+        chart_data = []
+        for index, row in ihsg_data.iterrows():
+            try:
+                idx_wib = index.tz_convert("Asia/Jakarta")
+            except Exception:
+                idx_wib = index
+                
+            chart_data.append({
+                "time": idx_wib.strftime('%H:%M'),
+                "price": round(float(row['Close']), 2)
+            })
+
+        return {
+            "status": "success",
+            "latest_price": round(price, 2),
+            "change_point": round(change, 2),   # Selisih poin asli
+            "change_pct": round(pct, 2),        # Persentase yang sekarang pasti cocok dengan Google
+            "last_update": last_time_str,
+            "data": chart_data
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
 @app.get("/report/{ticker}")
 def get_model_report(ticker: str):
     if df_results.empty:
@@ -111,7 +174,7 @@ def predict_stock(request: StockRequest):
     return {
         "status": "success", "ticker": ticker, "latest_price": float(df["Close"].iloc[-1]),
         "prediction": pred_label, "probabilities": {"up": p_up, "down": p_down, "sideways": p_side},
-        "metrics": {"precision": metric_lookup.get(ticker, {}).get("Prec", 0), "f1": metric_lookup.get(ticker, {}).get("F1", 0)}
+        "metrics": {"precision": float(metric_lookup.get(ticker, {}).get("Prec", 0)), "f1": float(metric_lookup.get(ticker, {}).get("F1", 0))} # DIBUNGKUS FLOAT
     }
 
 @app.post("/watchlist")
@@ -143,7 +206,9 @@ def scan_watchlist(request: WatchlistRequest):
 
             p_regime = hybrid_models[search_ticker]["regime_model"].predict_proba(X_pred)[:, 1][0]
             p_dir = hybrid_models[search_ticker]["direction_model"].predict_proba(X_pred)[:, 1][0]
-            p_up, p_down = p_regime * p_dir, p_regime * (1 - p_dir)
+            
+            # DIBUNGKUS FLOAT DI SINI
+            p_up, p_down = float(p_regime * p_dir), float(p_regime * (1 - p_dir))
 
             pred_label = "Strong Up" if p_up > p_down and p_up > (1 - p_regime) else ("Strong Down" if p_down > p_up and p_down > (1 - p_regime) else "Sideways")
             try: pct_today = float((df_raw.iloc[-1]["Close"] - df_raw.iloc[-2]["Close"]) / df_raw.iloc[-2]["Close"] * 100)
@@ -151,12 +216,24 @@ def scan_watchlist(request: WatchlistRequest):
 
             results.append({
                 "ticker": search_ticker, "status": "success", "prediction": pred_label,
-                "close": round(float(last["Close"].iloc[-1]), 2), "rsi_14": round(float(last["rsi_14"].iloc[-1]), 2),
-                "vol_ratio": round(float(last["volume_ratio"].iloc[-1]), 2), "p_strong_up": round(p_up, 4),
-                "model_prec": round(metric_lookup.get(search_ticker, {}).get("Prec", 0), 4),
-                "change_today_pct": round(pct_today, 2)
+                "close": round(float(last["Close"].iloc[-1]), 2), 
+                "rsi_14": round(float(last["rsi_14"].iloc[-1]), 2),
+                "vol_ratio": round(float(last["volume_ratio"].iloc[-1]), 2), 
+                "p_strong_up": round(float(p_up), 4), # DIBUNGKUS FLOAT
+                "model_prec": round(float(metric_lookup.get(search_ticker, {}).get("Prec", 0)), 4), # DIBUNGKUS FLOAT
+                "change_today_pct": round(float(pct_today), 2),
+                "anomaly_score": round(float(last["anomaly_score"].iloc[-1]), 2),
             })
         except Exception as e:
             results.append({"ticker": search_ticker, "status": "error", "message": str(e)})
 
     return {"status": "success", "total": len(request.tickers), "data": results}
+
+@app.get("/reports")
+def get_all_reports():
+    if df_results.empty:
+        return {"status": "error", "message": "Data laporan tidak tersedia."}
+    
+    # Hapus kolom matrix confusion agar respon API tidak error/berat
+    df_clean = df_results.drop(columns=['Regime_CM', 'Dir_CM'], errors='ignore')
+    return {"status": "success", "data": df_clean.to_dict(orient="records")}
